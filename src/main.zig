@@ -1,11 +1,11 @@
 const std = @import("std");
 const Tunnel = @import("tunnel.zig");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.page_allocator;
 
     const mode: Tunnel.Mode = findMode: {
-        var argv = std.process.args();
+        var argv = init.minimal.args.iterate();
         while (argv.next()) |arg| {
             if (std.mem.eql(u8, arg, "client")) break :findMode .client;
         }
@@ -13,20 +13,22 @@ pub fn main() !void {
     };
 
     const stream = if (mode == .client)
-        try std.net.tcpConnectToAddress(std.net.Address.initIp4([4]u8{ 127, 0, 0, 1 }, 1337))
+        try std.Io.net.HostName.connect(try std.Io.net.HostName.init("127.0.0.1"), init.io, 1337, .{ .mode = .stream })
     else server: {
         std.debug.print("Listenning...\n", .{});
-        var server = try std.net.Address.initIp4([4]u8{ 0, 0, 0, 0 }, 1337).listen(
+        const address = try std.Io.net.IpAddress.parse("0.0.0.0", 1337);
+        var server = try address.listen(
+            init.io,
             .{ .reuse_address = true },
         );
-        defer server.deinit();
+        defer server.deinit(init.io);
 
-        const client = try server.accept();
+        const client = try server.accept(init.io);
         std.debug.print("Accepted!\n", .{});
-        break :server client.stream;
+        break :server client;
     };
 
-    var tunnel = Tunnel.init(allocator, stream, null);
+    var tunnel = Tunnel.init(init.io, allocator, stream, null);
     defer tunnel.deinit();
 
     // try tunnel.addAllowed([1]u8{0} ** 32); // handshake will fail

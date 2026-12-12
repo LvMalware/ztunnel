@@ -12,10 +12,11 @@ pub const Mode = enum(u8) {
 };
 
 pub const PublicKey = struct {
+    const length = X25519.public_length + Kyber.PublicKey.encoded_length;
     ecc: [X25519.public_length]u8,
     kyber: Kyber.PublicKey,
-    pub fn toBytes(self: PublicKey) [X25519.public_length + Kyber.PublicKey.bytes_length]u8 {
-        var buf: [X25519.public_length + Kyber.PublicKey.bytes_length]u8 = undefined;
+    pub fn toBytes(self: PublicKey) [length]u8 {
+        var buf: [length]u8 = undefined;
         std.mem.copyForwards(u8, &buf, &self.ecc);
         std.mem.copyForwards(u8, buf[self.ecc.len..], &self.kyber.toBytes());
         return buf;
@@ -24,7 +25,7 @@ pub const PublicKey = struct {
     pub fn fromBytes(buf: []const u8) !PublicKey {
         var p: PublicKey = undefined;
         std.mem.copyForwards(u8, &p.ecc, buf[0..X25519.public_length]);
-        p.kyber = try Kyber.PublicKey.fromBytes(buf[X25519.public_length..][0..Kyber.PublicKey.bytes_length]);
+        p.kyber = try Kyber.PublicKey.fromBytes(buf[X25519.public_length..][0..Kyber.PublicKey.encoded_length]);
         return p;
     }
 };
@@ -33,8 +34,8 @@ pub const PrivateKey = struct {
     ecc: [X25519.secret_length]u8,
     kyber: Kyber.SecretKey,
 
-    pub fn toBytes(self: PrivateKey) [X25519.secret_length + Kyber.SecretKey.bytes_length]u8 {
-        var buf: [X25519.secret_length + Kyber.SecretKey.bytes_length]u8 = undefined;
+    pub fn toBytes(self: PrivateKey) [X25519.secret_length + Kyber.SecretKey.encoded_length]u8 {
+        var buf: [X25519.secret_length + Kyber.SecretKey.encoded_length]u8 = undefined;
         std.mem.copyForwards(u8, &buf, &self.ecc);
         std.mem.copyForwards(u8, buf[self.ecc.len..], &self.kyber.toBytes());
         return buf;
@@ -43,7 +44,7 @@ pub const PrivateKey = struct {
     pub fn fromBytes(buf: []const u8) !PrivateKey {
         var p: PrivateKey = undefined;
         std.mem.copyForwards(u8, &p.ecc, buf[0..X25519.public_length]);
-        p.kyber = try Kyber.SecretKey.fromBytes(buf[X25519.public_length..][0..Kyber.SecretKey.bytes_length]);
+        p.kyber = try Kyber.SecretKey.fromBytes(buf[X25519.public_length..][0..Kyber.SecretKey.encoded_length]);
         return p;
     }
 };
@@ -51,9 +52,9 @@ pub const PrivateKey = struct {
 pub const KeyPair = struct {
     public: PublicKey,
     private: PrivateKey,
-    pub fn generate() KeyPair {
-        const ecc = X25519.KeyPair.generate();
-        const kyber = Kyber.KeyPair.generate();
+    pub fn generate(io: std.Io) KeyPair {
+        const ecc = X25519.KeyPair.generate(io);
+        const kyber = Kyber.KeyPair.generate(io);
         return .{
             .public = .{
                 .ecc = ecc.public_key,
@@ -67,46 +68,29 @@ pub const KeyPair = struct {
     }
 };
 
-pub const Reader = std.io.Reader(Self, anyerror, read);
-pub const Writer = std.io.Writer(Self, anyerror, write);
-
+io: std.Io,
 prng: *std.Random.Xoshiro256,
 secret: [GCM.key_length]u8,
-stream: std.net.Stream,
-verify: bool,
+stream: std.Io.net.Stream,
 keypair: KeyPair,
-allowed: std.ArrayList([]u8),
 allocator: std.mem.Allocator,
 
-pub fn init(allocator: std.mem.Allocator, stream: std.net.Stream, keypair: ?KeyPair) Self {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, stream: std.Io.net.Stream, keypair: ?KeyPair) Self {
     const prng = allocator.create(std.Random.Xoshiro256) catch unreachable;
-    prng.seed(std.crypto.random.int(u64));
+
+    var seed: [@sizeOf(u64)]u8 = undefined;
+    io.random(seed[0..]);
+
+    prng.seed(std.mem.readInt(u64, seed[0..], .big));
+
     return .{
+        .io = io,
         .prng = prng,
         .secret = undefined,
-        .verify = false,
         .stream = stream,
-        .keypair = keypair orelse KeyPair.generate(),
-        .allowed = std.ArrayList([]u8).init(allocator),
+        .keypair = keypair orelse KeyPair.generate(io),
         .allocator = allocator,
     };
-}
-
-/// add a public key to the allow-list, after this function is called, the handshake process will validate that
-/// ECC keys are allowed.
-pub fn addAllowed(self: *Self, public: [X25519.public_length]u8) !void {
-    const clone = try self.allocator.dupe(u8, &public);
-    errdefer self.allocator.free(clone);
-    try self.allowed.append(clone);
-    self.verify = true;
-}
-
-/// verify that a given ECC public key is allowed
-pub fn isAllowed(self: Self, public: [X25519.public_length]u8) bool {
-    for (self.allowed.items) |allowed| {
-        if (std.mem.eql(u8, allowed, &public)) return true;
-    }
-    return !self.verify;
 }
 
 /// use X25519Kyber768 to perform key-exchange.
@@ -116,16 +100,20 @@ pub fn keyExchange(self: *Self, mode: Mode) !void {
 
     defer @memset(&digest, 0);
 
+    var buffer: [PublicKey.length]u8 = undefined;
+    var stream_writer = self.stream.writer(self.io, buffer[0..]);
+    var stream_reader = self.stream.reader(self.io, buffer[0..]);
+
     switch (mode) {
         .client => {
-            try self.stream.writeAll(&self.keypair.public.toBytes());
+            try stream_writer.interface.writeAll(&self.keypair.public.toBytes());
+            try stream_writer.interface.flush();
 
             var ecc_public: [X25519.public_length]u8 = undefined;
             var kyber_ciphertext: [Kyber.ciphertext_length]u8 = undefined;
-            if (try self.stream.readAll(&ecc_public) != ecc_public.len) return error.BrokenPipe;
-            if (try self.stream.readAll(&kyber_ciphertext) != kyber_ciphertext.len) return error.BrokenPipe;
 
-            if (!self.isAllowed(ecc_public)) return error.PublicKeyNotAllowed;
+            try stream_reader.interface.readSliceAll(&ecc_public);
+            try stream_reader.interface.readSliceAll(&kyber_ciphertext);
 
             var shared_ecc = try X25519.scalarmult(self.keypair.private.ecc, ecc_public);
             var shared_kyber = try self.keypair.private.kyber.decaps(&kyber_ciphertext);
@@ -138,21 +126,20 @@ pub fn keyExchange(self: *Self, mode: Mode) !void {
             sha3.update(&shared_kyber);
         },
         .server => {
-            var public: [X25519.public_length + Kyber.PublicKey.bytes_length]u8 = undefined;
-            if (try self.stream.readAll(&public) != public.len) return error.BrokenPipe;
+            var public: [PublicKey.length]u8 = undefined;
+            try stream_reader.interface.readSliceAll(&public);
             const client = try PublicKey.fromBytes(&public);
 
-            if (!self.isAllowed(public[0..X25519.public_length].*)) return error.PublicKeyNotAllowed;
-
             var shared_ecc = try X25519.scalarmult(self.keypair.private.ecc, client.ecc);
-            var shared_kyber = client.kyber.encaps(null);
+            var shared_kyber = client.kyber.encaps(self.io);
             defer {
                 @memset(&shared_ecc, 0);
                 @memset(&shared_kyber.shared_secret, 0);
             }
 
-            try self.stream.writeAll(&self.keypair.public.ecc);
-            try self.stream.writeAll(&shared_kyber.ciphertext);
+            try stream_writer.interface.writeAll(&self.keypair.public.ecc);
+            try stream_writer.interface.writeAll(&shared_kyber.ciphertext);
+            try stream_writer.interface.flush();
 
             sha3.update(&shared_ecc);
             sha3.update(&shared_kyber.shared_secret);
@@ -165,13 +152,9 @@ pub fn keyExchange(self: *Self, mode: Mode) !void {
 }
 
 pub fn deinit(self: *Self) void {
-    self.stream.close();
+    self.stream.close(self.io);
     @memset(self.secret[0..], 0);
     self.allocator.destroy(self.prng);
-    for (self.allowed.items) |public| {
-        self.allocator.free(public);
-    }
-    self.allowed.deinit();
 }
 
 pub fn write(self: Self, buffer: []const u8) !usize {
@@ -185,16 +168,6 @@ pub fn read(self: Self, buffer: []u8) !usize {
     const limit = if (data.len > buffer.len) buffer.len else data.len;
     std.mem.copyForwards(u8, buffer[0..], data[0..limit]);
     return limit;
-}
-
-/// conforms to Reader interface
-pub fn reader(self: Self) Reader {
-    return .{ .context = self };
-}
-
-/// conforms with writer interface
-pub fn writer(self: Self) Writer {
-    return .{ .context = self };
 }
 
 /// The frame contents looks like the following:
@@ -266,7 +239,9 @@ pub fn writeFrame(self: Self, data: []const u8) !void {
     const aes = AES.initEnc(self.secret);
     aes.encrypt(buffer[0..16], buffer[0..16]);
 
-    try self.stream.writeAll(buffer[0..]);
+    var stream_writer = self.stream.writer(self.io, buffer[0..]);
+    stream_writer.interface.advance(buffer.len);
+    try stream_writer.interface.flush();
 }
 
 /// When reading a frame, the receiver must decrypt the first 16 bytes to figure the length of data and the nonce, that
@@ -274,7 +249,8 @@ pub fn writeFrame(self: Self, data: []const u8) !void {
 pub fn readFrame(self: Self, allocator: std.mem.Allocator) ![]u8 {
     var nonceLen: [4 + GCM.nonce_length]u8 = undefined;
 
-    if (try self.stream.readAll(nonceLen[0..]) != nonceLen.len) return error.BrokenPipe;
+    var nonce_reader = self.stream.reader(self.io, nonceLen[0..]);
+    try nonce_reader.interface.fill(nonceLen.len);
 
     // AES-ECB decrypt nonce + bufLen
     const aes = AES.initDec(self.secret);
@@ -284,7 +260,8 @@ pub fn readFrame(self: Self, allocator: std.mem.Allocator) ![]u8 {
     const buffer = try self.allocator.alloc(u8, length);
     defer self.allocator.free(buffer);
 
-    if (try self.stream.readAll(buffer[0..]) != buffer.len) return error.BrokenPipe;
+    var buf_reader = self.stream.reader(self.io, buffer[0..]);
+    try buf_reader.interface.fill(buffer.len);
 
     const tag = buffer[buffer.len - GCM.tag_length ..][0..GCM.tag_length];
     const nonce = nonceLen[0..GCM.nonce_length];
